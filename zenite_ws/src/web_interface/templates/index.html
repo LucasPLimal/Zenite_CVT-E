@@ -15,6 +15,7 @@
     <div class="robot-select-header">
       <h1 id="robot-select-title">Escolha seu robô</h1>
       <p>Selecione um robô livre para controlar. Cada robô só pode ser usado por uma pessoa por vez.</p>
+      <button type="button" class="buttonSecondary logout-btn">Sair</button>
     </div>
 
     <div id="robot-grid" class="robot-grid" aria-live="polite"></div>
@@ -37,8 +38,10 @@
 
     <div class="robot-select-footer">
       <span id="robot-count" class="robot-count">0 robôs · 0 livres</span>
-      <button type="button" id="release-all-btn" class="buttonSecondary">Tornar todos os robôs livres</button>
-    </div>
+      <div class="flex flex-row flex-wrap gap-2">
+        <button type="button" id="release-all-btn" class="buttonSecondary">Tornar todos os robôs livres</button>
+      </div>
+      </div>
   </section>
 
   <main id="control-main">
@@ -48,17 +51,35 @@
           <span class="robot-dot" aria-hidden="true"></span>
           <span>Você está controlando <strong id="robot-bar-name">—</strong></span>
         </div>
-        <button type="button" id="change-robot-btn" class="buttonSecondary">Trocar de robô</button>
-      </div>
+         <div class="flex flex-row gap-2">
+          <button type="button" id="change-robot-btn" class="buttonSecondary">Trocar de robô</button>
+        </div>
+         </div>
       <div class="canvas-wrap">
         <canvas id="video-canvas"></canvas>
         <div id="no-video" class="no-video">Aguardando imagem da câmera…</div>
       </div>
+
+            <!-- Missão: "Concluir missão" só habilita perto do alvo; o dashboard fica sempre disponível -->
+      <div class="dashboard-link" style="display:flex;flex-wrap:wrap;align-items:center;gap:0.75rem">
+        <button type="button" id="complete-btn" class="buttonPrimary" disabled
+                title="Disponível quando o robô chegar ao destino">
+          Concluir missão
+        </button>
+        <button type="button" id="dashboard-btn" class="buttonSecondary">
+          Ver dashboard
+        </button>
+        <span id="complete-hint" class="dashboard-hint">
+          "Concluir missão" é liberado quando o robô chega ao destino.
+        </span>
+      </div>
+      
       <div class="badges">
         <span id="conn-badge" class="error">Desconectado</span>
         <span id="cam-badge" class="error">Câmera desconectada</span>
         <span id="homog-badge" class="error">Sem calibração</span>
         <span id="loc-badge" class="error">robô não localizado</span>
+        <button type="button" class="buttonSecondary logout-btn">Sair</button>
       </div>
       <div class="console">
         <h2>Console</h2>

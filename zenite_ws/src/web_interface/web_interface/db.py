@@ -4,7 +4,8 @@ Banco de dados de usuários do Zênite (MySQL).
 Tabelas:
   * usuarios : contas dos usuários (senha armazenada como hash);
   * sessoes  : sessões ativas (somente hash do token);
-  * missoes  : missões dos robôs.
+  * missoes  : missões dos robôs (com status: andamento / não concluída / concluída);
+  * posicao  : trajetória do robô durante a missão (x, y e instante).
 
 Configuração por variáveis de ambiente:
   ZENITE_DB_HOST
@@ -43,6 +44,11 @@ DB_CONFIG = {
 
 # Duração da sessão: 7 dias.
 SESSAO_DURACAO_S = 7 * 24 * 3600
+
+# Estados possíveis de uma missão (coluna missoes.status).
+STATUS_ANDAMENTO = 1
+STATUS_NAO_CONCLUIDA = 2
+STATUS_CONCLUIDA = 3
 
 # Parâmetros do scrypt.
 _SCRYPT = dict(n=2 ** 14, r=8, p=1, dklen=32)
@@ -84,11 +90,29 @@ SCHEMA = [
         fim         DATETIME,
         destino_x   DOUBLE,
         destino_y   DOUBLE,
-        chegou      TINYINT,
+        status      TINYINT NOT NULL DEFAULT 1,
         erro_final  DOUBLE,
 
         FOREIGN KEY (usuario_id)
-            REFERENCES usuarios(id)
+            REFERENCES usuarios(id),
+
+        CONSTRAINT chk_missoes_status CHECK (status IN (1, 2, 3))
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
+
+    """
+    CREATE TABLE IF NOT EXISTS posicao (
+        id          INT AUTO_INCREMENT PRIMARY KEY,
+        missao_id   INT NOT NULL,
+        instante    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        x           DOUBLE NOT NULL,
+        y           DOUBLE NOT NULL,
+
+        INDEX idx_posicao_missao_instante (missao_id, instante),
+
+        FOREIGN KEY (missao_id)
+            REFERENCES missoes(id)
+            ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """
 ]
@@ -99,13 +123,53 @@ def _conectar():
     return mysql.connector.connect(**DB_CONFIG)
 
 
+def _migrar_chegou_para_status(cursor) -> None:
+    """Bancos antigos: troca missoes.chegou por missoes.status.
+
+    Só age se a coluna `chegou` ainda existir, então pode rodar a cada
+    inicialização sem efeito colateral. Conversão dos valores antigos:
+      chegou = 1    -> 3 (concluída)
+      chegou = 0    -> 2 (não concluída)
+      chegou = NULL -> 1 (andamento)
+    """
+
+    cursor.execute(
+        """
+        SELECT COUNT(*)
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'missoes'
+          AND COLUMN_NAME = 'chegou'
+        """
+    )
+
+    if cursor.fetchone()[0] == 0:
+        return
+
+    cursor.execute(
+        """
+        UPDATE missoes
+        SET chegou = CASE chegou WHEN 1 THEN 3 WHEN 0 THEN 2 ELSE 1 END
+        """
+    )
+    cursor.execute(
+        """
+        ALTER TABLE missoes
+            CHANGE COLUMN chegou status TINYINT NOT NULL DEFAULT 1,
+            ADD CONSTRAINT chk_missoes_status CHECK (status IN (1, 2, 3))
+        """
+    )
+
+
 def init_db() -> None:
-    """Cria as tabelas, caso ainda não existam."""
+    """Cria as tabelas, caso ainda não existam, e migra bancos antigos."""
 
     with closing(_conectar()) as conn:
         with closing(conn.cursor()) as cursor:
             for tabela in SCHEMA:
                 cursor.execute(tabela)
+
+            _migrar_chegou_para_status(cursor)
 
         conn.commit()
 
@@ -293,3 +357,131 @@ def delete_session(token: Optional[str]) -> None:
             )
 
         conn.commit()
+
+
+# ---------------------------------------------------------------------- #
+# Missões e posições
+# ---------------------------------------------------------------------- #
+
+def criar_missao(usuario_id: int, robo_id: int,
+                 destino_x: float, destino_y: float) -> int:
+    """Abre uma missão (status 1, em andamento) e devolve seu ID."""
+
+    with closing(_conectar()) as conn:
+        with closing(conn.cursor()) as cursor:
+
+            cursor.execute(
+                """
+                INSERT INTO missoes
+                    (usuario_id, robo_id, inicio, destino_x, destino_y, status)
+                VALUES (%s, %s, NOW(), %s, %s, %s)
+                """,
+                (usuario_id, robo_id, destino_x, destino_y,
+                 STATUS_ANDAMENTO)
+            )
+
+            missao_id = cursor.lastrowid
+
+        conn.commit()
+
+    return int(missao_id)
+
+
+def registrar_posicao(missao_id: int, x: float, y: float) -> None:
+    """Grava um ponto da trajetória do robô (o instante é o de agora)."""
+
+    with closing(_conectar()) as conn:
+        with closing(conn.cursor()) as cursor:
+
+            cursor.execute(
+                """
+                INSERT INTO posicao (missao_id, x, y)
+                VALUES (%s, %s, %s)
+                """,
+                (missao_id, x, y)
+            )
+
+        conn.commit()
+
+
+def concluir_missao(missao_id: int,
+                    erro_final: Optional[float] = None) -> bool:
+    """Muda a missão de andamento (1) para concluída (3).
+
+    Devolve True se a missão foi concluída agora; False se ela não existe
+    ou já não estava em andamento (evita concluir duas vezes).
+    """
+
+    with closing(_conectar()) as conn:
+        with closing(conn.cursor()) as cursor:
+
+            cursor.execute(
+                """
+                UPDATE missoes
+                SET status = %s, fim = NOW(), erro_final = %s
+                WHERE id = %s AND status = %s
+                """,
+                (STATUS_CONCLUIDA, erro_final, missao_id,
+                 STATUS_ANDAMENTO)
+            )
+
+            alterou = cursor.rowcount > 0
+
+        conn.commit()
+
+    return alterou
+
+
+def encerrar_sem_concluir(missao_id: int) -> bool:
+    """Muda a missão de andamento (1) para não concluída (2).
+
+    Usada quando o usuário troca de alvo, troca de robô ou perde a conexão
+    antes de concluir. Devolve True se a missão estava em andamento.
+    """
+
+    with closing(_conectar()) as conn:
+        with closing(conn.cursor()) as cursor:
+
+            cursor.execute(
+                """
+                UPDATE missoes
+                SET status = %s, fim = NOW()
+                WHERE id = %s AND status = %s
+                """,
+                (STATUS_NAO_CONCLUIDA, missao_id, STATUS_ANDAMENTO)
+            )
+
+            alterou = cursor.rowcount > 0
+
+        conn.commit()
+
+    return alterou
+
+
+def encerrar_missoes_abertas(usuario_id: Optional[int] = None) -> int:
+    """Marca como não concluídas as missões que ficaram em andamento.
+
+    Sem argumento, vale para todos os usuários (útil ao iniciar o servidor,
+    porque uma queda deixa missões presas no status 1). Devolve quantas
+    missões foram encerradas.
+    """
+
+    sql = """
+        UPDATE missoes
+        SET status = %s, fim = NOW()
+        WHERE status = %s
+    """
+    params = [STATUS_NAO_CONCLUIDA, STATUS_ANDAMENTO]
+
+    if usuario_id is not None:
+        sql += " AND usuario_id = %s"
+        params.append(usuario_id)
+
+    with closing(_conectar()) as conn:
+        with closing(conn.cursor()) as cursor:
+            cursor.execute(sql, tuple(params))
+            total = cursor.rowcount
+
+        conn.commit()
+
+    return total

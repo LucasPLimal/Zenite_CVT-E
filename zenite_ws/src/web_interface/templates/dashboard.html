@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Zênite — Dashboard</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}">
+  <style>
+    .dash-wrap { max-width: 72rem; margin: 0 auto; padding: 1.5rem; display: flex; flex-direction: column; gap: 1rem; }
+    .dash-top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+    .dash-grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); }
+    .dash-card { min-height: 12rem; }
+  </style>
+</head>
+<body>
+  <div class="dash-wrap">
+    <header class="dash-top">
+      <h1>Dashboard{% if usuario %} — {{ usuario.nome }}{% endif %}</h1>
+      <a href="/" class="buttonPrimary">Voltar ao controle</a>
+    </header>
+    <main class="dash-grid">
+      <section class="sectionTab dash-card"><h2>Estado dos robôs</h2><p>Em construção.</p></section>
+      <section class="sectionTab dash-card"><h2>Missões</h2><p>Em construção.</p></section>
+      <section class="sectionTab dash-card"><h2>Desempenho do controle</h2><p>Em construção.</p></section>
+      <section class="sectionTab dash-card"><h2>Trajetórias</h2><p>Em construção.</p></section>
+    </main>
+  </div>
+</body>
+</html>

@@ -81,7 +81,7 @@ public:
             this->create_publisher<geometry_msgs::msg::Point>(
 
                 // Tópico utilizado pelo ControlNode.
-                "/desired_position",
+                "robot_" + std::to_string(0) + "/desired_position",
 
                 // Tamanho da fila.
                 10);

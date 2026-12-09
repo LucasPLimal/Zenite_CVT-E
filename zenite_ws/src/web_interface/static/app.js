@@ -33,7 +33,9 @@ const calibrateToggle = document.getElementById('calibrate-toggle');
 const switchPont = document.getElementById('switchPont');
 const switchLoc = document.getElementById('switchLoc');
 const switchPerc = document.getElementById('switchPerc');
-
+const completeBtn = document.getElementById('complete-btn');
+const completeHint = document.getElementById('complete-hint');
+const dashboardBtn = document.getElementById('dashboard-btn');
 const rangeInputs = Array.from(document.querySelectorAll('.slider-row input[type="range"]'));
 
 const MAX_ROBOTS = 8;            // limite de robôs na lista
@@ -43,7 +45,8 @@ const ROBOT_COLORS = ['#22c55e', '#ef4444', '#3b82f6', '#eab308', '#d946ef', '#0
 const STALE_MS = 5000; // tempo sem frame/pose até marcar badge como desconectado
 const TRAIL_MAX = 80;  // pontos guardados no rastro de percurso
 const CALIBRATION_HOLD_MS = 1000; // tempo que os pontos ficam verdes após o 4º clique
-
+const ARRIVE_M = 0.15; // distância (m) em que o robô conta como "chegou"
+const LEAVE_M = 0.25;  // distância (m) para voltar a bloquear (evita piscar)
 let ws = null;
 let currentPose = null;   // {x, y, px?, py?}
 let initialPose = null;   // primeira pose recebida {x, y}
@@ -62,7 +65,8 @@ let btScanning = false;   // o servidor está procurando dispositivos Bluetooth
 let btDevices = [];       // [{mac, name, likely_robot, connected}]
 let btConnectingMac = null; // dispositivo com tentativa de conexão em andamento
 let poseTrail = [];       // últimas posições (px, py) para o "percurso do robô"
-
+let completing = false;   // "Concluir missão" enviado, aguardando o servidor
+let nearGoal = false;     // robô perto do alvo atual
 // Calibração: modo de clique alternativo que marca os 4 cantos da arena
 // (ordem: (0,0) -> (2.75,0) -> (2.75,2.25) -> (0,2.25)) em vez de enviar um alvo.
 let calibrating = false;
@@ -208,6 +212,12 @@ function connect() {
     if (event.code === 4401) { location.href = '/login'; return; }
 
     setBadge(connBadge, false, 'Desconectado');
+    // Sem conexão o servidor encerra a missão (não concluída): esquece o alvo.
+    completing = false;
+    currentGoal = null;
+    goalValue.textContent = '—';
+    nearGoal = false;
+    updateCompleteButton();
     setTimeout(connect, 1500); // reconexão automática
   };
 
@@ -247,7 +257,43 @@ function resetTelemetry() {
   [poseValue, initialValue, goalValue, lastGoalValue].forEach((el) => {
     el.textContent = '—';
   });
+  updateCompleteButton();
 }
+
+function distanceToGoal() {
+  if (!currentPose || !currentGoal) return null;
+  return Math.hypot(currentPose.x - currentGoal.x, currentPose.y - currentGoal.y);
+}
+
+// Liga o botão quando o robô chega perto do alvo; desliga se ele se afastar,
+// se não houver alvo ou se a pose parar de chegar.
+function updateCompleteButton() {
+  const fresh = currentPose !== null && (Date.now() - lastPoseAt) < STALE_MS;
+  const d = fresh ? distanceToGoal() : null;
+
+  if (d === null) nearGoal = false;
+  else if (!nearGoal && d <= ARRIVE_M) nearGoal = true;
+  else if (nearGoal && d > LEAVE_M) nearGoal = false;
+
+    completeBtn.disabled = !nearGoal || completing;
+  completeHint.classList.toggle('hidden', nearGoal);
+}
+
+// "Concluir missão": pede ao servidor para mudar a missão de andamento para
+// concluída. O servidor confere a distância até o alvo antes de aceitar.
+completeBtn.addEventListener('click', () => {
+  if (completeBtn.disabled) return;
+  completing = true;
+  updateCompleteButton();
+  send({ type: 'complete_mission' });
+  addLog('Concluindo missão…');
+});
+
+// O dashboard fica sempre disponível. Abre em nova aba, para a tela de
+// controle continuar conectada e o robô não ser liberado.
+dashboardBtn.addEventListener('click', () => {
+  window.open('/dashboard', '_blank', 'noopener');
+});
 
 function handleJson(msg) {
   switch (msg.type) {
@@ -263,6 +309,7 @@ function handleJson(msg) {
         initialPose = { x: msg.x, y: msg.y };
         initialValue.textContent = formatMeters(initialPose);
       }
+      updateCompleteButton();
       break;
     case 'robots':
       multiUser = true;
@@ -301,7 +348,21 @@ function handleJson(msg) {
       currentGoal = msg;
       goalValue.textContent = formatMeters(msg);
       addLog(`Alvo enviado: ${formatMeters(msg)}`);
+      updateCompleteButton(); 
       break;
+      case 'mission_ack': {
+      // Missão concluída no servidor (status 3): limpa o alvo e trava o botão.
+      const cm = (msg.erro_final * 100).toFixed(1);
+      addLog(`Missão concluída. Erro final: ${cm} cm`
+        + (msg.saved ? '' : ' (não foi salva no banco)'));
+      if (currentGoal) lastGoalValue.textContent = formatMeters(currentGoal);
+      currentGoal = null;
+      goalValue.textContent = '—';
+      nearGoal = false;
+      completing = false;
+      updateCompleteButton();
+      break;
+    }
     case 'calibrate_ack':
       // O overlay verde já está visível desde o 4º clique e some sozinho
       // após CALIBRATION_HOLD_MS (ver finishCalibrationHold).
@@ -310,6 +371,8 @@ function handleJson(msg) {
       break;
     case 'error':
       addLog(msg.message, true);
+      completing = false;   // se o pedido de concluir foi recusado, libera de novo
+      updateCompleteButton();
       if (calibrating) {
         // Pontos inválidos: cancela o overlay verde e deixa tentar de novo.
         clearTimeout(calibrationHoldTimer);
@@ -725,6 +788,20 @@ releaseAllBtn.addEventListener('click', () => {
   addLog('Todos os robôs foram liberados.');
 });
 
+// Botões "Sair" (tela de escolha e barra do robô): devolve o robô, encerra
+// a sessão no servidor e volta para o login.
+document.querySelectorAll('.logout-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    send({ type: 'release_robot' });                   // libera o robô na hora
+    try {
+      await fetch('/api/logout', { method: 'POST' });  // apaga a sessão e o cookie
+    } catch (e) {
+      // sem resposta do servidor: segue para o login mesmo assim
+    }
+    location.href = '/login';
+  });
+});
+
 // ------------------------------------------------------------------ //
 // Util
 // ------------------------------------------------------------------ //
@@ -752,6 +829,8 @@ setInterval(() => {
 
   const locOk = currentPose !== null && (now - lastPoseAt) < STALE_MS;
   setBadge(locBadge, locOk, locOk ? 'Robô localizado' : 'Robô não localizado');
+
+  updateCompleteButton(); 
 }, 1000);
 
 connect();

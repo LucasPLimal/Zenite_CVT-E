@@ -11,6 +11,13 @@ Um único WebSocket (/ws) por cliente transporta tudo:
       {"type": "release_all"}                    libera todos (fase de testes)
       {"type": "bt_scan"} | {"type": "bt_connect", "mac": ...}
       {"type": "goal" | "params" | "calibrate" | "reload_homography"}
+      {"type": "complete_mission"}               conclui a missão em andamento
+  servidor -> cliente (missão): {"type": "mission_ack", "status": 3, ...}
+
+Missões: cada alvo enviado abre uma missão no banco (status 1, andamento) e a
+trajetória do robô é gravada em `posicao`. "complete_mission" muda o status
+para 3 (concluída), se o robô estiver perto do alvo. Se o usuário trocar de
+alvo, de robô ou perder a conexão antes, a missão fica 2 (não concluída).
 
 Multiusuário: cada navegador tem um token; o robô escolhido fica reservado a
 ele (ver reservations.py). Alvo (clique) e telemetria valem só para o robô do
@@ -25,8 +32,10 @@ duas tasks nunca escrevem no mesmo WebSocket ao mesmo tempo.
 
 import asyncio
 import contextlib
+import math
+import time
 import uuid
-from typing import Dict
+from typing import Dict, Optional
 
 from fastapi.responses import HTMLResponse, RedirectResponse   # acrescente RedirectResponse
 from . import db
@@ -44,6 +53,8 @@ from .ros_bridge import RosBridgeNode
 STREAM_RATE_HZ = 30.0
 HOUSEKEEPING_PERIOD_S = 0.25
 LEGACY_ROBOT_ID = 0
+POSITION_PERIOD_S = 0.5     # intervalo entre posições gravadas na missão
+ARRIVE_TOLERANCE_M = 0.25   # distância máxima ao alvo para concluir (= LEAVE_M do app.js)
 
 
 class Client:
@@ -51,6 +62,11 @@ class Client:
         self.user = None   # usuário logado (dict) ou None
         self.token = token
         self.queue: asyncio.Queue = asyncio.Queue()
+        # Missão em andamento (None quando não há).
+        self.mission_goal = None    # (x, y) do alvo, em metros
+        self.mission_robot = None   # robô da missão
+        self.mission_id = None      # id em `missoes` (None sem login ou se o banco falhar)
+        self.last_saved = 0.0       # último instante (monotonic) em que gravou posição
 
 
 def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
@@ -140,6 +156,7 @@ def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
     templates = Jinja2Templates(directory=f'{share_dir}/templates')
 
     db.init_db()  # cria o banco/tabelas se não existirem
+    db.encerrar_missoes_abertas()  # missões presas por uma queda anterior -> status 2
     app.include_router(build_router(templates))  # liga /login, /api/...
 
     @app.get('/', response_class=HTMLResponse)
@@ -147,6 +164,14 @@ def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
         if require_login and user_from_cookies(request.cookies) is None:
             return RedirectResponse('/login', status_code=303)
         return templates.TemplateResponse(request, 'index.html')
+    
+    @app.get('/dashboard', response_class=HTMLResponse)
+    async def dashboard(request: Request):
+        user = user_from_cookies(request.cookies)
+        if require_login and user is None:
+            return RedirectResponse('/login', status_code=303)
+        return templates.TemplateResponse(request, 'dashboard.html', {'usuario': user})
+    
 
     # ------------------------------------------------------------------ #
     # WebSocket
@@ -187,6 +212,7 @@ def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
         finally:
             sender.cancel()
             clients.pop(conn_id, None)
+            await end_mission(client)  # caiu a conexão: missão não concluída
             if reservations.disconnect(conn_id):
                 push_robots()
 
@@ -195,6 +221,50 @@ def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
         if not multiuser():
             return LEGACY_ROBOT_ID
         return reservations.robot_of(client.token)
+
+    # ------------------------------------------------------------------ #
+    # Missões
+    # ------------------------------------------------------------------ #
+
+    background_tasks: set = set()
+
+    def spawn(coro):
+        """Roda uma corrotina em segundo plano, sem travar o streaming."""
+        task = asyncio.create_task(coro)
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+
+    async def run_db(func, *args):
+        """Chama o banco (síncrono) numa thread; devolve None se falhar."""
+        try:
+            return await asyncio.to_thread(func, *args)
+        except Exception as e:
+            bridge.get_logger().error(f'Banco de dados: {e}')
+            return None
+
+    def clear_mission(client: Client) -> Optional[int]:
+        """Esquece a missão do cliente e devolve o id dela (se houver)."""
+        mission_id = client.mission_id
+        client.mission_goal = None
+        client.mission_robot = None
+        client.mission_id = None
+        return mission_id
+
+    async def end_mission(client: Client):
+        """Encerra a missão em andamento como não concluída (status 2)."""
+        mission_id = clear_mission(client)
+        if mission_id is not None:
+            await run_db(db.encerrar_sem_concluir, mission_id)
+
+    async def start_mission(client: Client, robot_id: int, x: float, y: float):
+        """Abre a missão do alvo recém-enviado (a anterior vira não concluída)."""
+        await end_mission(client)
+        client.mission_goal = (x, y)
+        client.mission_robot = robot_id
+        client.last_saved = 0.0
+        if client.user is not None:  # sem login não há usuário para gravar
+            client.mission_id = await run_db(
+                db.criar_missao, client.user['id'], robot_id, x, y)
 
     async def _stream_to_client(ws: WebSocket, client: Client):
         """Única task que escreve no WebSocket: fila JSON + frame/pose mais recentes."""
@@ -213,10 +283,27 @@ def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
             robot_id = robot_of(client)
             if robot_id != pose_robot:  # trocou de robô: recomeça a telemetria
                 pose_robot, pose_seq = robot_id, 0
+
+            # Perdeu o robô da missão (trocou, liberou, caiu o Bluetooth).
+            if (client.mission_goal is not None
+                    and robot_id != client.mission_robot):
+                mission_id = clear_mission(client)
+                if mission_id is not None:
+                    spawn(run_db(db.encerrar_sem_concluir, mission_id))
+
             if robot_id is not None:
                 pose, pose_seq = bridge.get_pose(robot_id, pose_seq)
                 if pose is not None:
                     await ws.send_json({'type': 'pose', **pose})
+
+                    # Trajetória: grava a posição a cada POSITION_PERIOD_S.
+                    now = time.monotonic()
+                    if (client.mission_id is not None
+                            and robot_id == client.mission_robot
+                            and now - client.last_saved >= POSITION_PERIOD_S):
+                        client.last_saved = now
+                        spawn(run_db(db.registrar_posicao, client.mission_id,
+                                     pose['x'], pose['y']))
 
             await asyncio.sleep(period)
 
@@ -266,9 +353,38 @@ def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
             try:
                 ack = bridge.publish_goal(
                     robot_id, float(data['x']), float(data['y']))
-                out.put_nowait({'type': 'goal_ack', **ack})
             except Exception as e:
                 out.put_nowait({'type': 'error', 'message': str(e)})
+                return
+            out.put_nowait({'type': 'goal_ack', **ack})
+            await start_mission(client, robot_id, ack['x'], ack['y'])
+
+        elif msg_type == 'complete_mission':
+            robot_id = robot_of(client)
+            if robot_id is None or client.mission_goal is None:
+                out.put_nowait({'type': 'error',
+                                'message': 'Não há missão em andamento.'})
+                return
+            pose, _ = bridge.get_pose(robot_id, 0)  # pose mais recente
+            if pose is None:
+                out.put_nowait({'type': 'error',
+                                'message': 'Sem a posição do robô.'})
+                return
+            gx, gy = client.mission_goal
+            erro = math.hypot(pose['x'] - gx, pose['y'] - gy)
+            if erro > ARRIVE_TOLERANCE_M:
+                out.put_nowait({'type': 'error',
+                                'message': 'O robô ainda não chegou ao alvo.'})
+                return
+            mission_id = clear_mission(client)
+            saved = None
+            if mission_id is not None:
+                saved = await run_db(db.concluir_missao, mission_id, erro)
+            out.put_nowait({'type': 'mission_ack',
+                            'status': db.STATUS_CONCLUIDA,
+                            'mission_id': mission_id,
+                            'erro_final': erro,
+                            'saved': saved is True})
 
         elif msg_type == 'params':
             bridge.publish_params(

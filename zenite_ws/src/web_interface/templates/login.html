@@ -35,13 +35,13 @@
         <button type="button" class="buttonNav" data-alvo="form-cadastro">Criar conta</button>
       </div>
 
-      <form id="form-login" autocomplete="on">
+      <form id="form-login" autocomplete="off">
         <label>E-mail <input type="email" name="email" autocomplete="email" required></label>
         <label>Senha <input type="password" name="senha" autocomplete="current-password" required></label>
         <button type="submit" class="buttonPrimary">Entrar</button>
       </form>
 
-      <form id="form-cadastro" class="hidden" autocomplete="on">
+      <form id="form-cadastro" class="hidden" autocomplete="off">
         <label>Nome <input type="text" name="nome" autocomplete="name" maxlength="60" required></label>
         <label>E-mail <input type="email" name="email" autocomplete="email" required></label>
         <label>Senha (mínimo 6 caracteres) <input type="password" name="senha" autocomplete="new-password" minlength="6" required></label>
@@ -86,6 +86,13 @@
       } catch (e) {
         msgErro.textContent = 'Sem conexão com o servidor.';
       }
+
+      window.addEventListener('pageshow', function () {
+        document.querySelectorAll('form input').forEach(input => {
+            input.value = '';
+        });
+    });
+
     }
 
     formLogin.addEventListener('submit', (e) => { e.preventDefault(); enviar(formLogin, '/api/login'); });
