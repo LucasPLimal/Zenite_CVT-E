@@ -485,3 +485,68 @@ def encerrar_missoes_abertas(usuario_id: Optional[int] = None) -> int:
         conn.commit()
 
     return total
+
+
+# ---------------------------------------------------------------------- #
+# Leitura para o dashboard
+# ---------------------------------------------------------------------- #
+
+def listar_missoes(usuario_id: Optional[int] = None) -> list:
+    """Missões do usuário (ou de todos, sem argumento), da mais recente à mais antiga."""
+
+    sql = """
+        SELECT id, robo_id, inicio, fim, destino_x, destino_y,
+               status, erro_final
+        FROM missoes
+    """
+    params: tuple = ()
+
+    if usuario_id is not None:
+        sql += " WHERE usuario_id = %s"
+        params = (usuario_id,)
+
+    sql += " ORDER BY inicio DESC, id DESC"
+
+    with closing(_conectar()) as conn:
+        with closing(conn.cursor(dictionary=True)) as cursor:
+            cursor.execute(sql, params)
+            linhas = cursor.fetchall()
+
+    for linha in linhas:                       # datas -> texto ISO (JSON)
+        for campo in ('inicio', 'fim'):
+            if linha[campo] is not None:
+                linha[campo] = linha[campo].isoformat()
+
+    return linhas
+
+
+def trajetoria_missao(missao_id: int,
+                      usuario_id: Optional[int] = None) -> list:
+    """Posições (x, y, instante) de uma missão, em ordem de tempo.
+
+    Com `usuario_id`, só devolve se a missão for desse usuário.
+    """
+
+    sql = """
+        SELECT p.x, p.y, p.instante
+        FROM posicao p
+        JOIN missoes m ON m.id = p.missao_id
+        WHERE p.missao_id = %s
+    """
+    params = [missao_id]
+
+    if usuario_id is not None:
+        sql += " AND m.usuario_id = %s"
+        params.append(usuario_id)
+
+    sql += " ORDER BY p.instante, p.id"
+
+    with closing(_conectar()) as conn:
+        with closing(conn.cursor(dictionary=True)) as cursor:
+            cursor.execute(sql, tuple(params))
+            linhas = cursor.fetchall()
+
+    for linha in linhas:
+        linha['instante'] = linha['instante'].isoformat()
+
+    return linhas

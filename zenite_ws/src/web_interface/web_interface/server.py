@@ -37,7 +37,7 @@ import time
 import uuid
 from typing import Dict, Optional
 
-from fastapi.responses import HTMLResponse, RedirectResponse   # acrescente RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from . import db
 from .auth import build_router, user_from_cookies
 
@@ -53,7 +53,7 @@ from .ros_bridge import RosBridgeNode
 STREAM_RATE_HZ = 30.0
 HOUSEKEEPING_PERIOD_S = 0.25
 LEGACY_ROBOT_ID = 0
-POSITION_PERIOD_S = 0.5     # intervalo entre posições gravadas na missão
+POSITION_PERIOD_S = 1.0     # intervalo entre posições gravadas na missão (s)
 ARRIVE_TOLERANCE_M = 0.25   # distância máxima ao alvo para concluir (= LEAVE_M do app.js)
 
 
@@ -171,6 +171,32 @@ def create_app(bridge: RosBridgeNode, require_login: bool = True) -> FastAPI:
         if require_login and user is None:
             return RedirectResponse('/login', status_code=303)
         return templates.TemplateResponse(request, 'dashboard.html', {'usuario': user})
+
+    # Dados do dashboard (lidos pelo static/dashboard.jsx). Cada usuário só vê
+    # as próprias missões; sem login (require_login=False) mostra todas.
+
+    @app.get('/api/dashboard/missoes')
+    async def api_dashboard_missoes(request: Request):
+        user = user_from_cookies(request.cookies)
+        if require_login and user is None:
+            return JSONResponse({'erro': 'Não autenticado.'}, status_code=401)
+        missoes = await run_db(db.listar_missoes, user['id'] if user else None)
+        if missoes is None:
+            return JSONResponse({'erro': 'Falha ao ler o banco de dados.'},
+                                status_code=500)
+        return JSONResponse(missoes)
+
+    @app.get('/api/dashboard/missoes/{missao_id}/trajetoria')
+    async def api_dashboard_trajetoria(missao_id: int, request: Request):
+        user = user_from_cookies(request.cookies)
+        if require_login and user is None:
+            return JSONResponse({'erro': 'Não autenticado.'}, status_code=401)
+        pontos = await run_db(db.trajetoria_missao, missao_id,
+                              user['id'] if user else None)
+        if pontos is None:
+            return JSONResponse({'erro': 'Falha ao ler o banco de dados.'},
+                                status_code=500)
+        return JSONResponse(pontos)
     
 
     # ------------------------------------------------------------------ #
